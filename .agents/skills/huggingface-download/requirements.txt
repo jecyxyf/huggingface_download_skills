@@ -1,0 +1,5 @@
+xunlei-open-dlsdk==1.0.3
+xunlei-open-dlsdk-native-macos-universal==1.0.3 ; sys_platform == "darwin"
+xunlei-open-dlsdk-native-linux-x64==1.0.3 ; sys_platform == "linux" and (platform_machine == "x86_64" or platform_machine == "amd64" or platform_machine == "AMD64")
+xunlei-open-dlsdk-native-windows-x64==1.0.3 ; sys_platform == "win32"
+xunlei-open-dlsdk-native-windows-x86==1.0.3 ; sys_platform == "win32"
