@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
 """Download public Hugging Face files with the Xunlei SDK."""
+
 import argparse
 import base64
-from collections import deque
-from contextlib import ExitStack, closing
 import ctypes
-from dataclasses import dataclass, field
-from datetime import datetime
 import errno
 import hashlib
 import http.client
-from importlib.resources import files as package_files
-from itertools import zip_longest
 import json
-from math import ceil
 import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import signal
@@ -23,11 +16,18 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from threading import Event, Lock, Thread
 import time
+from collections import defaultdict, deque
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field
+from importlib.resources import files as package_files
+from itertools import zip_longest
+from math import ceil
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import quote, unquote, urlsplit
 
-from sdk_ranges import RangeRelay, Source, physical_interface
+from progress import Progress
+from sdk_ranges import RangeRelay, Segment, Source, physical_interface
 
 WINDOWS = os.name == "nt"
 if WINDOWS:
@@ -41,16 +41,23 @@ CACHE_DIR = SKILL_DIR / ".cache" / "downloads"
 STATE_NAME = ".hf-download"
 SDK_CONCURRENT_DOWNLOADS = 20
 SDK_CONNECTIONS_PER_FILE = 20
-SDK_MIN_SEGMENT_BYTES = 4 * 1024**2
-SDK_PREVIEW_SECONDS = 15
+BLOCK_BYTES = 128 * 1024**2
 MAX_RATE = 100_000_000
-REPORT_INTERVAL = 30
-SPEED_WINDOW = 60
-RETRIES = 3
+RETRIES = 120
 CURL = (
-    "curl", "-q", "--proxy", "", "--noproxy", "*", "--silent", "--show-error",
-    "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
-    "--connect-timeout", "10", "--ipv4",
+    "curl",
+    "-q",
+    "--silent",
+    "--show-error",
+    "--fail",
+    "--location",
+    "--proto",
+    "=https",
+    "--proto-redir",
+    "=https",
+    "--connect-timeout",
+    "10",
+    "--ipv4",
 )
 
 
@@ -58,7 +65,8 @@ def parse_url(url):
     parsed = urlsplit(url)
     bits = [unquote(part) for part in parsed.path.strip("/").split("/")]
     if (
-        parsed.scheme != "https" or parsed.netloc.lower() != "huggingface.co"
+        parsed.scheme != "https"
+        or parsed.netloc.lower() != "huggingface.co"
         or len(bits) < 2
         or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", bit) for bit in bits[:2])
     ):
@@ -82,12 +90,15 @@ def parse_url(url):
 def checked_path(name):
     parts = name.split("/")
     if (
-        any(part in ("", ".", "..") for part in parts) or parts[0] == STATE_NAME
-        or "\\" in name or any(ord(char) < 32 for char in name)
+        any(part in ("", ".", "..") for part in parts)
+        or parts[0] == STATE_NAME
+        or "\\" in name
+        or any(ord(char) < 32 for char in name)
     ):
         raise ValueError(f"无效文件路径 {name!r}")
     if WINDOWS and any(
-        PureWindowsPath(part).is_reserved() or part.endswith((" ", "."))
+        PureWindowsPath(part).is_reserved()
+        or part.endswith((" ", "."))
         or any(char in '<>:"|?*' for char in part)
         for part in parts
     ):
@@ -123,7 +134,7 @@ def source_files(repo, revision, mode, selection, curl=CURL):
         if mode == "file":
             name = checked_path(remote).name
         else:
-            name = remote[len(selection) + 1:] if selection else remote
+            name = remote[len(selection) + 1 :] if selection else remote
         checked_path(name)
         checked_path(remote)
         lfs = entry.get("lfs")
@@ -149,21 +160,12 @@ class Download:
     url: str
     size: int
     checksum: str
+    verified_stat: tuple = None
 
     def hasher(self):
         if len(self.checksum) == 64:
             return hashlib.sha256()
         return hashlib.sha1(f"blob {self.size}\0".encode())
-
-
-def digest_file(item, path=None, on_chunk=None):
-    digest = item.hasher()
-    with (item.target if path is None else path).open("rb") as incoming:
-        for block in iter(lambda: incoming.read(4 * 1024**2), b""):
-            digest.update(block)
-            if on_chunk:
-                on_chunk()
-    return digest.hexdigest()
 
 
 def acquire_lock(path, locks, directory):
@@ -183,6 +185,9 @@ def acquire_lock(path, locks, directory):
 def check_manifest(manifest, source, directory):
     saved = manifest["source"]
     same_selection = saved[0].lower() == source[0].lower() and saved[2:] == list(source[2:])
+    for revision in (source[1], saved[1]):
+        if revision and re.fullmatch("[0-9a-f]{40}", revision) and revision != manifest["revision"]:
+            raise ValueError("续传清单与指定的固定版本不一致")
     pinned_url = saved[1] == manifest["revision"]
     acceptable_revision = source[1] in (saved[1], manifest["revision"])
     if not same_selection or not (acceptable_revision or (pinned_url and source[1] in (None, "main"))):
@@ -212,193 +217,113 @@ def move_legacy_cache(directory, state, source):
     shutil.rmtree(legacy)
 
 
-def prepare(url, directory, locks, state=None, curl=CURL, progress=None):
+@dataclass(frozen=True)
+class Settings:
+    block_bytes: int = BLOCK_BYTES
+    connections: int = SDK_CONNECTIONS_PER_FILE
+    files: int = SDK_CONCURRENT_DOWNLOADS
+    retries: int = RETRIES
+    stall: int = 90
+    slow_window: int = 180
+    slow_rate: int = 1_000_000
+    offline: int = 600
+
+    def __post_init__(self):
+        if self.block_bytes <= 0 or not 1 <= self.connections <= 20 or not 1 <= self.files <= 20:
+            raise ValueError("分块大小须为正数，文件数和连接数须为 1 到 20。")
+        if (
+            not 0 <= self.retries <= RETRIES
+            or min(self.stall, self.slow_window, self.slow_rate, self.offline) <= 0
+        ):
+            raise ValueError("重试次数须为 0 到 120，超时和低速阈值须为正数。")
+
+
+def identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def verify_disk(item, progress, phase):
+    progress.update(item, phase=phase, checked=0, connections=0)
+    if item.target.is_symlink() or not item.target.is_file() or item.target.stat().st_size != item.size:
+        raise ValueError(f"落盘文件大小或类型不符 {item.target}")
+    digest = item.hasher()
+    count = 0
+    with item.target.open("rb") as incoming:
+        initial = identity(os.fstat(incoming.fileno()))
+        for block in iter(lambda: incoming.read(4 * 1024**2), b""):
+            digest.update(block)
+            count += len(block)
+            progress.update(item, checked=count)
+    if digest.hexdigest() != item.checksum or initial != identity(item.target.stat()):
+        raise ValueError(f"落盘文件校验失败，保留缓存 {item.target}")
+    item.verified_stat = initial
+    progress.update(item, phase="已完成", received=item.size)
+    print(f"已校验 {item.target} {item.checksum}", flush=True)
+
+
+def prepare(url, directory, state, progress, settings):
     source = parse_url(url)
     directory = Path(directory).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    state = directory / STATE_NAME if state is None else state
     if state.is_symlink():
         raise ValueError(f"续传目录不能是符号链接 {state}")
     move_legacy_cache(directory, state, source)
     state.mkdir(mode=0o700, exist_ok=True)
-    if state == directory / STATE_NAME:
-        acquire_lock(state / "lock", locks, directory)
+    print(f"续传缓存 {state}", flush=True)
     manifest_path = state / "manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         check_manifest(manifest, source, directory)
     else:
-        commit, files = source_files(*source, curl=curl)
+        commit, files = source_files(*source)
         manifest = {"source": list(source), "revision": commit, "files": files}
         temporary = state / "manifest.tmp"
         temporary.write_text(json.dumps(manifest, ensure_ascii=False) + "\n", encoding="utf-8")
         temporary.replace(manifest_path)
 
+    revision = manifest["revision"]
+    if not re.fullmatch("[0-9a-f]{40}", revision) or not manifest["files"]:
+        raise ValueError("下载清单缺少固定版本或文件")
     remaining = []
     verified = []
-    complete = 0
     for index, entry in enumerate(manifest["files"]):
+        remote = checked_path(entry["remote"])
+        expected_name = remote.name if source[2] == "file" else str(remote.relative_to(source[3] or "."))
+        if (
+            expected_name != entry["name"]
+            or (source[2] == "file" and str(remote) != source[3])
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", entry["checksum"])
+            or not isinstance(entry["size"], int)
+            or entry["size"] < 0
+        ):
+            raise ValueError("下载清单中的文件信息无效")
         target = directory / checked_path(entry["name"])
         if target.is_symlink() or not target.resolve().is_relative_to(directory):
             raise ValueError(f"目标路径指向目录外 {target}")
         item = Download(
-            target, state / str(index),
+            target,
+            state / str(index),
             f"{HOST}/{source[0]}/resolve/{manifest['revision']}/{quote(entry['remote'])}",
-            entry["size"], entry["checksum"],
+            entry["size"],
+            entry["checksum"],
+        )
+        progress.register(
+            item, 0 if target.exists() else ceil(item.size / settings.block_bytes), settings.connections
         )
         if target.exists():
-            if not target.is_file() or target.stat().st_size != item.size or digest_file(item) != item.checksum:
-                raise ValueError(f"已有文件与这个版本不一致 {target}")
-            complete += item.size
             verified.append(item)
-            print(f"已校验 {target.name}", flush=True)
             continue
         if item.staging.is_symlink():
             raise ValueError(f"续传目录不能是符号链接 {item.staging}")
         item.staging.mkdir(exist_ok=True)
         remaining.append(item)
-    if progress is not None:
-        progress.set_sdk_files(state, remaining, verified)
+    for item in verified:
+        verify_disk(item, progress, "复核已有文件")
     print(f"{source[0]} @ {manifest['revision']} → {directory}", flush=True)
-    return remaining, complete
+    return remaining, verified
 
 
-@dataclass
-class SdkTaskProgress:
-    name: str
-    total: int = None
-    verified: int = 0
-    files: dict = field(default_factory=dict)
-    sample_at: float = None
-    sample_bytes: int = 0
-
-    def row(self, now, phase):
-        name = self.name.replace("|", "\\|")
-        if self.total is None:
-            status = phase if phase in ("已暂停", "失败") else "准备"
-            return f"| {name} | — | — | — | — | — | {status} |"
-
-        received = self.verified + sum(count for count, _, _ in self.files.values())
-        rate = max(0, received - self.sample_bytes) / max(now - self.sample_at, 0.001)
-        self.sample_at, self.sample_bytes = now, received
-        percent = 100 * received / self.total if self.total else 100
-        statuses = {status for _, status, _ in self.files.values()}
-        status = next((state for state in ("校验中", "下载中", "重试中", "等待") if state in statuses), "已完成")
-        if phase in ("已暂停", "失败") and status != "已完成":
-            status = phase
-        remaining = "—"
-        stopped = status in ("已完成", "已暂停", "失败")
-        if stopped or status == "校验中":
-            rate = 0
-        elif rate > 0 and received < self.total:
-            hours, minutes = divmod(ceil((self.total - received) / rate / 60), 60)
-            remaining = f"{hours} 小时 {minutes} 分" if hours else f"{minutes} 分钟"
-        size = f"{self.total} B"
-        for divisor, unit in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")):
-            if self.total >= divisor:
-                size = f"{self.total / divisor:.2f} {unit}"
-                break
-        measured = [count for _, _, count in self.files.values() if count is not None]
-        connections = "0" if stopped else str(sum(measured)) if measured else "—"
-        return f"| {name} | {size} | {percent:.2f}% | {rate / 1e6:.2f} MB/s | {connections} | {remaining} | {status} |"
-
-
-class Progress:
-    def __init__(self, per_file=False):
-        self.lock = Lock()
-        self.ended = Event()
-        self.phase = "准备"
-        self.total = None
-        self.received = 0
-        self.rate = 0
-        self.per_file = per_file
-        self.sdk_tasks = {}
-
-    def __enter__(self):
-        self.show()
-        self.thread = Thread(target=self.follow, daemon=True)
-        self.thread.start()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.ended.set()
-        self.thread.join()
-        if exc_type is not None and self.sdk_tasks:
-            self.show("已暂停" if issubclass(exc_type, KeyboardInterrupt) else "失败", report_tasks=True)
-
-    def follow(self):
-        while not self.ended.wait(REPORT_INTERVAL):
-            self.show()
-
-    def update(self, received, rate=None):
-        with self.lock:
-            self.received = received
-            if rate is not None:
-                self.rate = rate
-
-    def set_total(self, total, complete):
-        with self.lock:
-            self.total = total
-            self.received = complete
-
-    def set_sdk_tasks(self, tasks):
-        with self.lock:
-            for url, _, state in tasks:
-                repo, _, _, selection = parse_url(url)
-                self.sdk_tasks[state] = {None: SdkTaskProgress(f"{repo}/{selection}" if selection else repo)}
-
-    def set_sdk_files(self, state, items, verified):
-        with self.lock:
-            now = time.monotonic()
-            if self.per_file:
-                rows = {}
-                for item in items:
-                    rows[item.target] = SdkTaskProgress(
-                        item.target.name, item.size, files={item.target: (0, "等待", 0)}, sample_at=now
-                    )
-                for item in verified:
-                    rows[item.target] = SdkTaskProgress(
-                        item.target.name, item.size, verified=item.size, sample_at=now, sample_bytes=item.size
-                    )
-                self.sdk_tasks[state] = dict(sorted(rows.items()))
-                return
-            task = self.sdk_tasks[state][None]
-            complete = sum(item.size for item in verified)
-            task.total = complete + sum(item.size for item in items)
-            task.verified = complete
-            task.files = {item.target: (0, "等待", None) for item in items}
-            task.sample_at, task.sample_bytes = now, complete
-
-    def update_sdk_file(self, item, received, phase, from_cache=False, connections=None):
-        with self.lock:
-            task = self.sdk_tasks[item.staging.parent][item.target if self.per_file else None]
-            if from_cache:
-                task.sample_bytes += received - task.files[item.target][0]
-            task.files[item.target] = received, phase, connections
-
-    def show(self, phase=None, report_tasks=False):
-        with self.lock:
-            if phase:
-                self.phase = phase
-            if self.total is None:
-                status = "进度待确认"
-            else:
-                percent = 100 * self.received / self.total if self.total else 100
-                status = f"{percent:.2f}% | {self.received / 1e9:.2f}/{self.total / 1e9:.2f} GB"
-            print(f"{self.phase} | {status} | {self.rate / 1e6:.2f} MB/s", flush=True)
-            if self.sdk_tasks and (phase is None or report_tasks):
-                now = time.monotonic()
-                timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)")
-                lines = [
-                    "", f"**{timestamp}**", "",
-                    "| 下载任务 | 文件大小 | 进度 | 速度 | 线程数 | 预计剩余 | 状态 |",
-                    "|---|---:|---:|---:|---:|---:|---|",
-                ]
-                lines.extend(task.row(now, self.phase) for rows in self.sdk_tasks.values() for task in rows.values())
-                print("\n".join(lines), flush=True)
-
-
-def publish_file(source, target, on_chunk=None):
+def publish_file(source, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     publish = Path.rename if WINDOWS else os.link
     try:
@@ -415,8 +340,6 @@ def publish_file(source, target, on_chunk=None):
         with source.open("rb") as incoming, pending_path.open("wb") as output:
             for block in iter(lambda: incoming.read(4 * 1024**2), b""):
                 output.write(block)
-                if on_chunk:
-                    on_chunk()
         publish(pending_path, target)
     finally:
         pending_path.unlink(missing_ok=True)
@@ -438,7 +361,8 @@ def xunlei_credentials(connect=None):
     login = connect(host) if connect else http.client.HTTPSConnection(host, timeout=20)
     with closing(login) as connection:
         connection.request(
-            "POST", "/api/v1/sdk/login_token",
+            "POST",
+            "/api/v1/sdk/login_token",
             body=json.dumps({"scopes": ["xtask.p2sp", "xindex.query"]}),
             headers={"Content-Type": "application/json", "X-API-Key": key},
         )
@@ -492,12 +416,15 @@ class Xunlei:
         self.succeeded = xl_dl.TASK_STATUS_SUCCEEDED
         self.failed = xl_dl.TASK_STATUS_FAILED
         self.stopped = xl_dl.TASK_STATUS_STOPPED
-        self.started = xl_dl.TASK_STATUS_STARTED
-        self.running = {xl_dl.TASK_STATUS_START_WAITING, xl_dl.TASK_STATUS_START_PENDING, self.started}
+        self.running = {
+            xl_dl.TASK_STATUS_START_WAITING,
+            xl_dl.TASK_STATUS_START_PENDING,
+            xl_dl.TASK_STATUS_STARTED,
+        }
         self.stopping = xl_dl.TASK_STATUS_STOP_PENDING
         app_id, token = xunlei_credentials(connect)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.check(self.sdk.init(app_id, "1.0", str(directory), save_tasks=True), "初始化")
+        self.check(self.sdk.init(app_id, "1.0", str(directory), save_tasks=False), "初始化")
         locks.callback(self.sdk.uninit)
         result, _ = self.sdk.login(token)
         self.check(result, "登录")
@@ -508,10 +435,6 @@ class Xunlei:
         )
         for label, name, value in settings:
             self.check(self.bind(name, ctypes.c_uint32)(value), label)
-        self.get_task_info = self.bind(
-            "xl_dl_get_task_info", ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-        )
 
     def bind(self, name, *argtypes):
         # The Python wrapper omits these documented C SDK functions.
@@ -529,38 +452,6 @@ class Xunlei:
         self.check(result, "查询任务")
         return state
 
-    def unfinished(self):
-        list_tasks = self.bind(
-            "xl_dl_get_unfinished_tasks", ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint32)
-        )
-        count = ctypes.c_uint32()
-        self.check(list_tasks(None, ctypes.byref(count)), "查询续传任务")
-        if not count.value:
-            return {}
-        tasks = (ctypes.c_uint64 * count.value)()
-        self.check(list_tasks(tasks, ctypes.byref(count)), "读取续传任务")
-        return {
-            (Path(self.task_info(task, b"save_path")), self.task_info(task, b"save_name"),
-             self.task_info(task, b"url")): task
-            for task in tasks[:count.value]
-        }
-
-    def task_info(self, task, field):
-        length = ctypes.c_uint32()
-        self.check(self.get_task_info(task, field, None, ctypes.byref(length)), "查询续传信息")
-        buffer = ctypes.create_string_buffer(length.value)
-        self.check(self.get_task_info(task, field, buffer, ctypes.byref(length)), "读取续传信息")
-        return buffer.value.decode("utf-8")
-
-    def traffic(self, task):
-        # The SDK reports origin, P2P, P2S, and one reserved uint64 counter.
-        counters = (ctypes.c_uint64 * 4)()
-        length = ctypes.c_uint32(ctypes.sizeof(counters))
-        result = self.get_task_info(task, b"traffic", counters, ctypes.byref(length))
-        if result == 0 and length.value >= 3 * ctypes.sizeof(ctypes.c_uint64):
-            return tuple(counters[:3])
-        return None
-
     def stop_pending(self, tasks):
         pending = []
         for task in tasks:
@@ -574,278 +465,334 @@ class Xunlei:
         while pending and time.monotonic() < deadline:
             time.sleep(0.2)
             states = ((task, self.sdk.get_task_state(task)) for task in pending)
-            pending = [task for task, (code, status) in states
-                       if not code and status.state_code in self.running | {self.stopping}]
+            pending = [
+                task
+                for task, (code, status) in states
+                if not code and status.state_code in self.running | {self.stopping}
+            ]
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as incoming:
+        for data in iter(lambda: incoming.read(4 * 1024**2), b""):
+            digest.update(data)
+    return digest.hexdigest()
 
 
 @dataclass
-class XunleiJob:
-    item: Download
-    payload: Path
-    url: str
+class Block:
+    index: int
+    start: int
     size: int
-    task: int = None
-    received: int = 0
-    attempts: int = 0
-    last_progress: float = 0
-    traffic_start: tuple = None
-    phase: str = "等待"
-
-    def start(self, xunlei, sample_traffic=False):
-        if self.task is None:
-            result, self.task = xunlei.sdk.create_p2sp_task(
-                self.url, str(self.payload.parent), self.payload.name,
-            )
-            xunlei.check(result, f"创建 {self.item.target.name} 的任务")
-        if sample_traffic and self.attempts == 0:
-            self.traffic_start = xunlei.traffic(self.task)
-        if xunlei.state(self.task).state_code not in xunlei.running:
-            xunlei.check(xunlei.sdk.start_task(self.task), f"启动 {self.item.target.name}")
-        self.attempts += 1
-        self.last_progress = time.monotonic()
-
-
-@dataclass
-class SdkFile:
-    item: Download
-    jobs: list
-    relay_key: str = None
-    pending: dict = field(default_factory=dict)
+    path: Path
+    retries: int = 0
+    ready_at: float = 0
+    checksum: str = ""
 
     @property
-    def received(self):
-        return sum(job.received for job in self.jobs)
+    def receipt(self):
+        return self.path.with_suffix(".sha256")
+
+    def restore(self):
+        if self.path.is_symlink() or self.receipt.is_symlink():
+            raise ValueError(f"无效分块路径 {self.path}")
+        if not self.path.is_file() or not self.receipt.is_file() or self.path.stat().st_size != self.size:
+            return False
+        expected = self.receipt.read_bytes().strip()
+        if re.fullmatch(b"[a-f0-9]{64}", expected) and sha256(self.path).encode() == expected:
+            self.checksum = expected.decode()
+            return True
+        return False
+
+    def accept(self, payload, segment):
+        if not segment.covered() or not payload.is_file() or payload.is_symlink():
+            return False
+        if payload.stat().st_size != self.size or segment.mirror.stat().st_size != self.size:
+            return False
+        digest = sha256(segment.mirror)
+        if sha256(payload) != digest:
+            return False
+        payload.replace(self.path)
+        with tempfile.NamedTemporaryFile(
+            dir=self.path.parent, mode="w", encoding="ascii", delete=False
+        ) as out:
+            tmp = Path(out.name)
+            out.write(digest + "\n")
+        tmp.replace(self.receipt)
+        self.checksum = digest
+        return True
 
 
-def check_sdk_payload(job):
-    path = job.payload
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"无效的 SDK 下载缓存 {path}")
-    if path.stat().st_size != job.size:
-        path.unlink()
-        raise RuntimeError(f"分段大小校验失败，请重新下载 {job.item.target.name}")
-    job.received = job.size
+@dataclass
+class Job:
+    task: int
+    block: Block
+    url: str
+    segment: Segment
+    payload: Path
+    last_progress: float
+    received: int = 0
 
 
-def finish_sdk(file):
-    item = file.item
-    print(f"校验 {item.target.name}", flush=True)
-    if len(file.jobs) == 1:
-        output = file.jobs[0].payload
-        checksum = digest_file(item, output)
-    else:
-        output = item.staging / "assembling"
-        if output.is_symlink():
-            raise ValueError(f"合并缓存不能是符号链接 {output}")
-        digest = item.hasher()
-        with output.open("wb") as destination:
-            for job in file.jobs:
-                check_sdk_payload(job)
-                with job.payload.open("rb") as incoming:
-                    for block in iter(lambda: incoming.read(4 * 1024**2), b""):
-                        digest.update(block)
-                        destination.write(block)
-        checksum = digest.hexdigest()
+@dataclass
+class FileQueue:
+    item: Download
+    blocks: list
+    source: Source
+    waiting: deque = field(default_factory=deque)
+    active: dict = field(default_factory=dict)
+    accepted: int = 0
+    verified: int = 0
 
-    if checksum != item.checksum:
-        output.unlink(missing_ok=True)
-        for job in file.jobs:
-            job.payload.unlink(missing_ok=True)
-        raise RuntimeError(f"文件校验失败，请重新下载 {item.target.name}")
-    publish_file(output, item.target)
-    output.unlink(missing_ok=True)
-    for job in file.jobs:
-        job.payload.unlink(missing_ok=True)
-    print(f"完成并校验 {item.target}", flush=True)
-
-
-def ranged_sdk_file(item, relay):
-    folder = item.staging / "sdk-ranges-v1"
-    if folder.is_symlink():
-        raise ValueError(f"分段缓存不能是符号链接 {folder}")
-    folder.mkdir(mode=0o700, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(folder)).hexdigest()
-    source = Source(item.url, item.size, item.checksum)
-    count = min(SDK_CONNECTIONS_PER_FILE, max(1, ceil(item.size / SDK_MIN_SEGMENT_BYTES)))
-    jobs = []
-    for index in range(count):
-        start = item.size * index // count
-        stop = item.size * (index + 1) // count
-        url = relay.add_segment(key, source, index, start, stop) if stop > start else ""
-        jobs.append(XunleiJob(item, folder / f"{index:02d}.bin", url, stop - start))
-    return SdkFile(item, jobs, key)
-
-
-def run_sdk_download(downloads, complete, progress, direct_interface=None):
-    legacy = {}
-    pending = []
-    for item in downloads:
-        folder = item.staging.parent / "xunlei"
-        if not folder.is_dir():
-            pending.append(item)
-            continue
-        config = folder / "config"
-        if not config.is_dir():
-            config = CACHE_DIR / "xunlei-config"
-        payload = folder / "files" / item.staging.name / item.target.name
-        payload.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        legacy.setdefault(config, []).append(SdkFile(item, [XunleiJob(item, payload, item.url, item.size)]))
-
-    if legacy and direct_interface:
-        raise ValueError("旧 SDK 缓存绑定了原下载地址，无法为续传任务切换网卡。缓存已保留。")
-    for config, files in legacy.items():
-        complete = run_sdk_batch(files, complete, config, progress)
-
-    if pending:
-        config = CACHE_DIR / "xunlei-ranges-config"
-        with RangeRelay(config / "relay.port", direct_interface) as relay:
-            files = [ranged_sdk_file(item, relay) for item in pending]
-            run_sdk_batch(files, complete, config, progress, relay)
-
-
-def run_sdk_batch(files, complete, config, progress, relay=None):
-    def update_file(file, phase, from_cache=False):
-        connections = relay.count(file.relay_key) if relay else None
-        progress.update_sdk_file(file.item, file.received, phase, from_cache, connections)
-
-    waiting = deque()
-    for file in files:
-        for job in file.jobs:
-            if job.payload.is_symlink():
-                raise ValueError(f"下载缓存不能是符号链接 {job.payload}")
-            if job.size == 0 and not job.payload.exists():
-                job.payload.touch()
-            if job.payload.exists():
-                check_sdk_payload(job)
+    @classmethod
+    def build(cls, item, settings, progress):
+        step = settings.block_bytes
+        folder = item.staging / f"blocks-v2-{step}-{item.checksum}"
+        if folder.is_symlink():
+            raise ValueError(f"无效缓存路径 {folder}")
+        folder.mkdir(exist_ok=True)
+        blocks = [
+            Block(i, start, min(step, item.size - start), folder / f"{i:06d}.bin")
+            for i, start in enumerate(range(0, item.size, step))
+        ]
+        queue = cls(item, blocks, Source(item.url, item.size, item.checksum))
+        progress.update(item, phase="复核缓存")
+        for block in blocks:
+            if block.restore():
+                queue.accepted += block.size
+                queue.verified += 1
+                progress.update(item, received=queue.accepted, verified=queue.verified)
             else:
-                file.pending[job.payload] = job
-        if file.pending:
-            waiting.append(file)
-        else:
-            update_file(file, "校验中", from_cache=True)
-            finish_sdk(file)
-            update_file(file, "已完成")
-            complete += file.item.size
-    if not waiting:
-        progress.update(complete)
-        return complete
+                queue.waiting.append(block)
+        progress.update(item, phase="等待")
+        if queue.verified:
+            print(f"{item.target.name} 已复核缓存 {queue.verified}/{len(blocks)} 块", flush=True)
+        return queue
 
-    simultaneous = sorted((len(file.pending) for file in waiting), reverse=True)[:SDK_CONCURRENT_DOWNLOADS]
-    with ExitStack() as sdk_lifetime:
-        xunlei = Xunlei(config, sdk_lifetime, sum(simultaneous), relay.connect if relay else None)
-        if relay:
-            xunlei.check(xunlei.sdk.set_dynamic_link_acceleration(False), "设置源站分段下载")
-        recovered = xunlei.unfinished()
-        for file in waiting:
-            for job in file.pending.values():
-                job.task = recovered.get((job.payload.parent, job.payload.name, job.url))
-                if job.task is not None:
-                    job.received = min(xunlei.state(job.task).downloaded_size, job.size)
-            update_file(file, "等待", from_cache=True)
+    @property
+    def key(self):
+        return self.item.target
 
-        active = {}
-        active_files = {}
-        preview_pending = True
-        preview_traffic = [0, 0, 0]
-        traffic_available = False
-        previous_bytes = complete + sum(file.received for file in waiting)
-        previous_time = time.monotonic()
-        print(f"正在短测迅雷 SDK，最多 {SDK_PREVIEW_SECONDS} 秒，短测数据保留在缓存中。", flush=True)
-        progress.update(previous_bytes)
-        progress.show("短测")
+    def fill(self, client, relay, settings, work, now):
+        for _ in range(len(self.waiting)):
+            if len(self.active) >= settings.connections:
+                break
+            block = self.waiting.popleft()
+            if block.ready_at > now:
+                self.waiting.append(block)
+                continue
+            token = os.urandom(16).hex()
+            payload = work / (token + ".bin")
+            url, segment = relay.add_segment(
+                self.key, self.source, block.start, block.start + block.size, work / (token + ".wire")
+            )
+            result, task = client.sdk.create_p2sp_task(url, str(work), payload.name)
+            client.check(result, f"创建 {self.key.name} 分块任务")
+            self.active[task] = Job(task, block, url, segment, payload, time.monotonic())
+            if client.state(task).state_code not in client.running:
+                client.check(client.sdk.start_task(task), f"启动 {self.key.name}")
 
-        def record_preview_traffic(job):
-            nonlocal traffic_available
-            counts = xunlei.traffic(job.task)
-            if counts is not None:
-                traffic_available = True
-                for index, (count, initial) in enumerate(zip(counts, job.traffic_start or (0, 0, 0))):
-                    preview_traffic[index] += max(0, count - initial)
+    def poll(self, client, relay, settings, now):
+        for task, job in list(self.active.items()):
+            if job.segment.fatal:
+                raise job.segment.fatal
+            state = client.state(task)
+            if state.downloaded_size > job.received:
+                job.last_progress = now
+            block = job.block
+            job.received = min(state.downloaded_size, block.size)
+            success = state.state_code == client.succeeded
+            stalled = now - max(job.last_progress, job.segment.last_io) >= settings.stall
+            if not success and not stalled and state.state_code not in (client.failed, client.stopped):
+                continue
+            if not success:
+                client.stop_pending([task])
+            client.check(client.sdk.delete_task(task, not success), "关闭分块任务")
+            del self.active[task]
+            segment = relay.remove(job.url)
+            try:
+                if segment.fatal:
+                    raise segment.fatal
+                if success and block.accept(job.payload, segment):
+                    self.accepted += block.size
+                    self.verified += 1
+                    continue
+                reason = (
+                    "接收内容与落盘数据不符" if success else relay.last_error(self.key) or "无进展或连接中断"
+                )
+                if block.retries >= settings.retries:
+                    raise TimeoutError(f"{self.key.name} 分块 {block.index} 重试耗尽，{reason}，已保留缓存。")
+                block.retries += 1
+                delay = min(60, 2 ** (block.retries - 1))
+                block.ready_at = time.monotonic() + delay
+                self.waiting.append(block)
+                print(
+                    f"{self.key.name} 块 {block.index} {reason}，{delay} 秒后重试 "
+                    f"({block.retries}/{settings.retries})",
+                    flush=True,
+                )
+            finally:
+                segment.mirror.unlink(missing_ok=True)
+                job.payload.unlink(missing_ok=True)
 
-        def report_progress(force=False):
-            nonlocal previous_bytes, previous_time, preview_pending
-            now = time.monotonic()
-            received = complete + sum(file.received for file in awaiting_or_active())
-            rate = max(0, received - previous_bytes) / max(now - previous_time, 0.001)
-            progress.update(received, rate)
-            interval = SDK_PREVIEW_SECONDS if preview_pending else REPORT_INTERVAL
-            if not force and now - previous_time < interval:
-                return
-            if preview_pending:
-                for _, job in active.values():
-                    record_preview_traffic(job)
-                if traffic_available and (any(preview_traffic) or received == previous_bytes):
-                    origin, p2p, p2s = preview_traffic
-                    sources = f"源站 {origin:,} B | P2P {p2p:,} B | P2S {p2s:,} B"
-                else:
-                    sources = "SDK 暂未提供有效的流量来源统计"
-                print(f"SDK 短测结果 | {rate / 1e6:.2f} MB/s | {sources}", flush=True)
-                preview_pending = False
-                progress.show("下载")
-            previous_bytes, previous_time = received, now
+    def report(self, relay, progress):
+        phase = "下载中" if self.active else ("重试中" if self.waiting else "待合并")
+        progress.update(
+            self.item,
+            phase=phase,
+            received=self.accepted + sum(j.received for j in self.active.values()),
+            traffic=relay.bytes_received(self.key),
+            connections=relay.count(self.key),
+            verified=self.verified,
+        )
 
-        def awaiting_or_active():
-            yield from waiting
-            yield from active_files.values()
-
+    def finish(self, progress):
+        item = self.item
+        if self.accepted != item.size or self.verified != len(self.blocks):
+            raise RuntimeError(f"分块不完整 {item.target}")
+        progress.update(item, phase="合并校验", checked=0, connections=0)
+        with tempfile.TemporaryDirectory(dir=item.staging, prefix="assembly-") as tmp:
+            output = Path(tmp) / "assembled"
+            self.assemble(output, progress)
+            publish_file(output, item.target)
+        # Only a file created by this invocation may be withdrawn on a failed read-back.
+        published = identity(item.target.stat())
         try:
-            while waiting or active:
-                while waiting and len(active_files) < SDK_CONCURRENT_DOWNLOADS:
-                    file = waiting.popleft()
-                    active_files[file.item.target] = file
-                    for job in file.pending.values():
-                        job.start(xunlei, sample_traffic=preview_pending)
-                        active[job.task] = file, job
+            verify_disk(item, progress, "落盘复核")
+        except ValueError:
+            if identity(item.target.lstat()) == published:
+                item.target.unlink()
+            raise
 
-                for task, (file, job) in tuple(active.items()):
-                    status = xunlei.state(task)
-                    now = time.monotonic()
-                    received = min(status.downloaded_size, job.size)
-                    if received > job.received:
-                        job.last_progress = now
-                    job.received = received
-                    if status.state_code == xunlei.succeeded:
-                        if preview_pending:
-                            record_preview_traffic(job)
-                        xunlei.check(xunlei.sdk.delete_task(task, False), f"关闭 {job.item.target.name} 的任务")
-                        del active[task]
-                        check_sdk_payload(job)
-                        del file.pending[job.payload]
-                    elif status.state_code in {xunlei.failed, xunlei.stopped} or now - job.last_progress >= SPEED_WINDOW:
-                        job.phase = "重试中"
-                        if job.attempts > RETRIES:
-                            reason = relay.last_error(file.relay_key) if relay else None
-                            detail = reason or f"错误码 {status.task_err_code}"
-                            raise RuntimeError(f"{job.item.target.name} 重试后仍未完成（{detail}），已保留缓存。")
-                        print(f"{job.item.target.name} 分段 {job.payload.stem} 正在重新连接"
-                              f"（{job.attempts}/{RETRIES}）。", flush=True)
-                        xunlei.stop_pending([task])
-                        job.start(xunlei)
-                    else:
-                        job.phase = "下载中" if status.state_code == xunlei.started else "等待"
+    def assemble(self, output, progress):
+        item = self.item
+        digest = item.hasher()
+        total = 0
+        with output.open("xb") as out:
+            for block in self.blocks:
+                block_hash = hashlib.sha256()
+                with block.path.open("rb") as incoming:
+                    for data in iter(lambda: incoming.read(4 * 1024**2), b""):
+                        digest.update(data)
+                        block_hash.update(data)
+                        out.write(data)
+                        total += len(data)
+                        progress.update(item, checked=total)
+                if block_hash.hexdigest() != block.checksum:
+                    raise ValueError(f"合并时分块 {block.index} 内容发生变化，续传将重下坏块。")
+            out.flush()
+            os.fsync(out.fileno())
+        if total != item.size or digest.hexdigest() != item.checksum:
+            raise ValueError(
+                f"整文件校验失败 {item.target.name}，缓存保留在 {item.staging}，"
+                f"实际 {digest.hexdigest()}，期望 {item.checksum}"
+            )
 
-                for target, file in tuple(active_files.items()):
-                    if file.pending:
-                        states = {job.phase for job in file.pending.values()}
-                        phase = next(state for state in ("下载中", "重试中", "等待") if state in states)
-                        update_file(file, phase)
-                        continue
-                    update_file(file, "校验中")
-                    progress.update(complete + sum(queued.received for queued in awaiting_or_active()))
-                    progress.show("校验")
-                    finish_sdk(file)
-                    update_file(file, "已完成")
-                    complete += file.item.size
-                    del active_files[target]
-                    if waiting or active:
-                        progress.show("短测" if preview_pending else "下载")
 
-                report_progress(force=not (waiting or active))
-                if active:
-                    time.sleep(0.5)
-        finally:
-            xunlei.stop_pending(active)
-    return complete
+class NetworkWatch:
+    def __init__(self, settings, now):
+        self.settings = settings
+        self.start = self.last_io = now
+        self.base = self.last = 0
+        self.trial = False
+
+    def poll(self, relay, now):
+        received = relay.bytes_received()
+        if received > self.last:
+            self.last_io = now
+            self.last = received
+        if now - self.last_io >= self.settings.offline:
+            raise TimeoutError("持续无法下载数据，已暂停并保留已校验分块。")
+        elapsed = now - self.start
+        window = min(30, self.settings.slow_window) if self.trial else self.settings.slow_window
+        if elapsed < window:
+            return
+        rate = (received - self.base) / elapsed
+        if self.trial:
+            if relay.nodes.finish_trial(rate):
+                print(f"采用更快的官方节点，试传均速 {rate / 1e6:.2f} MB/s", flush=True)
+            else:
+                relay.reconnect()
+                print("新节点无明显提速，恢复原节点。", flush=True)
+            self.trial = False
+        elif rate < self.settings.slow_rate and relay.nodes.try_alternate(rate):
+            print(f"低速 {rate / 1e6:.2f} MB/s，用待下载分块试用其他官方节点。", flush=True)
+            self.trial = True
+            relay.reconnect()
+        self.start, self.base = now, received
+
+
+def schedule(queues, client, relay, progress, settings, work):
+    pending = deque(queue for queue in queues if queue.waiting)
+    opened = []
+    watch = NetworkWatch(settings, time.monotonic())
+    try:
+        while pending or opened:
+            while pending and len(opened) < settings.files:
+                opened.append(pending.popleft())
+            now = time.monotonic()
+            for queue in opened[:]:
+                queue.poll(client, relay, settings, now)
+                queue.fill(client, relay, settings, work, now)
+                queue.report(relay, progress)
+                if not queue.active and not queue.waiting:
+                    opened.remove(queue)
+            if opened:
+                watch.poll(relay, time.monotonic())
+                time.sleep(0.25)
+    finally:
+        client.stop_pending([task for queue in opened for task in queue.active])
+
+
+def check_space(queues, settings):
+    if not queues:
+        return
+    # Keep all accepted blocks until the last file has passed the destination read-back.
+    staging = queues[0].item.staging
+    needs = defaultdict(int)
+    paths = {}
+    disk = staging.stat().st_dev
+    paths[disk] = staging
+    scratch = []
+    for q in queues:
+        size = q.item.size
+        needs[disk] += size - q.accepted + size
+        scratch.append(min(size - q.accepted, settings.connections * settings.block_bytes))
+        dest = next(p for p in q.item.target.parents if p.exists())
+        if dest.stat().st_dev != disk:
+            paths[dest.stat().st_dev] = dest
+            needs[dest.stat().st_dev] += size
+    needs[disk] += sum(sorted(scratch, reverse=True)[: settings.files])
+    for device, required in needs.items():
+        free = shutil.disk_usage(paths[device]).free
+        if required > free:
+            raise OSError(
+                f"{paths[device]} 空间不足，预计需要 {required / 1e9:.2f} GB，可用 {free / 1e9:.2f} GB。"
+            )
+
+
+def run_sdk_download(downloads, progress, direct_interface, settings):
+    queues = [FileQueue.build(item, settings, progress) for item in downloads]
+    check_space(queues, settings)
+    progress.show()
+    slots = sum(
+        sorted((min(len(q.waiting), settings.connections) for q in queues), reverse=True)[: settings.files]
+    )
+    if slots:
+        with tempfile.TemporaryDirectory(dir=CACHE_DIR, prefix="working-") as temp, ExitStack() as stack:
+            work = Path(temp)
+            relay = stack.enter_context(RangeRelay(direct_interface))
+            client = Xunlei(work / "sdk", stack, slots, relay.connect)
+            client.check(client.sdk.set_dynamic_link_acceleration(False), "设置源站分块下载")
+            print(
+                f"迅雷 SDK 并发上限 {slots}，每文件最多 {settings.connections} 路，"
+                f"分块大小 {settings.block_bytes} B",
+                flush=True,
+            )
+            schedule(queues, client, relay, progress, settings, work)
+    for queue in queues:
+        queue.finish(progress)
 
 
 def download_state(directory):
@@ -853,67 +800,75 @@ def download_state(directory):
     return CACHE_DIR / key
 
 
-def check_sdk_cache(directory, state):
-    if not state.exists():
-        state = directory / STATE_NAME
-    if any(state.glob("*/*.part")) or any(state.glob("*/aria2/*")):
-        raise ValueError(f"{directory} 有旧下载器的缓存，请为迅雷 SDK 选用另一个保存目录。")
-
-
-def run_download(url, directory, backend=None, extra_tasks=(), direct_interface=None, per_file=False):
+def run_download(
+    url, directory, backend=None, extra_tasks=(), direct_interface=None, per_file=True, settings=Settings()
+):
     if backend not in (None, "xunlei"):
         raise ValueError("下载仅支持迅雷 SDK。")
     if sys.platform == "darwin":
         direct_interface = direct_interface or "en0"
     physical_interface(direct_interface)
-    curl = (*CURL, "--interface", direct_interface) if direct_interface else CURL
     tasks = []
     for source, target in ((url, directory), *extra_tasks):
         target = Path(target).expanduser().resolve()
         tasks.append((source, target, download_state(target)))
     if len({state for _, _, state in tasks}) != len(tasks):
-        raise ValueError("同一批任务需要分别使用不同的保存目录。")
+        raise ValueError("同一批任务包含相同的保存目录。")
     lock_dir = CACHE_DIR / "locks"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with Progress(per_file) as progress, ExitStack() as locks:
+    with ExitStack() as locks:
         acquire_lock(lock_dir / "active-batch", locks, "共享下载队列")
         for _, target, state in tasks:
             acquire_lock(lock_dir / state.name, locks, target)
-        for _, target, state in tasks:
-            check_sdk_cache(target, state)
-        progress.set_sdk_tasks(tasks)
-        progress.show()
+        page = CACHE_DIR / (tasks[0][2].name + ".html")
+        print(f"本地进度表 {page}", flush=True)
+        progress = locks.enter_context(Progress(page, direct_interface, per_file))
         groups = []
-        complete = 0
+        all_items = []
         for source, target, state in tasks:
-            items, already_complete = prepare(source, target, locks, state, curl=curl, progress=progress)
+            items, verified = prepare(source, target, state, progress, settings)
             groups.append(items)
-            complete += already_complete
+            all_items.extend(items + verified)
         downloads = [item for row in zip_longest(*groups) for item in row if item]
-        if len({item.target.resolve() for item in downloads}) != len(downloads):
+        if len({item.target.resolve() for item in all_items}) != len(all_items):
             raise ValueError("同一批任务包含相同的目标文件，请使用不同的保存位置。")
-        total = complete + sum(item.size for item in downloads)
-        progress.set_total(total, complete)
-        run_sdk_download(downloads, complete, progress, direct_interface)
+        run_sdk_download(downloads, progress, direct_interface, settings)
+        for item in all_items:
+            if (
+                item.target.is_symlink()
+                or not item.target.is_file()
+                or item.target.stat().st_size != item.size
+                or item.verified_stat != identity(item.target.stat())
+                or progress.entries[item.target].phase != "已完成"
+            ):
+                raise ValueError(f"最终清单核对失败，已保留缓存 {item.target}")
         for _, _, state in tasks:
             shutil.rmtree(state)
-        progress.update(total, 0)
-        progress.show("校验完成", report_tasks=True)
+        print(f"验收通过 {len(all_items)} 个文件，共 {sum(i.size for i in all_items)} 字节", flush=True)
 
 
 def interrupt(_signal, _frame):
     raise KeyboardInterrupt
 
 
-def main(url, directory, backend=None, extra_tasks=(), direct_interface=None, per_file=False):
+def main(
+    url, directory, backend=None, extra_tasks=(), direct_interface=None, per_file=True, settings=Settings()
+):
     signal.signal(signal.SIGTERM, interrupt)
     if WINDOWS:
         signal.signal(signal.SIGBREAK, interrupt)
     try:
-        run_download(url, directory, backend, extra_tasks, direct_interface, per_file)
+        run_download(url, directory, backend, extra_tasks, direct_interface, per_file, settings)
     except KeyboardInterrupt:
-        raise SystemExit("下载已暂停，续传进度已保留。")
-    except (OSError, ValueError, KeyError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as failure:
+        raise SystemExit("下载已暂停，已校验分块已保留。")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        http.client.HTTPException,
+        subprocess.SubprocessError,
+    ) as failure:
         raise SystemExit(str(failure))
 
 
@@ -924,13 +879,39 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="Hugging Face 模型仓库、目录或文件网址")
     parser.add_argument("directory", help="保存目录")
+    parser.add_argument("--backend", choices=("xunlei",), help="仅支持迅雷 SDK")
     parser.add_argument(
-        "--backend", choices=("xunlei",),
-        help=f"使用迅雷 SDK，最多同时下载 {SDK_CONCURRENT_DOWNLOADS} 个文件，每个文件最多 {SDK_CONNECTIONS_PER_FILE} 条连接",
+        "--task",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("URL", "DIRECTORY"),
+        help="加入同批下载的另一个网址及保存目录，可重复使用",
     )
-    parser.add_argument("--task", nargs=2, action="append", default=[], metavar=("URL", "DIRECTORY"),
-                        help="加入同批下载的另一个网址及保存目录，可重复使用")
-    parser.add_argument("--direct-interface", help="指定 macOS 源站下载网卡，默认 en0")
-    parser.add_argument("--per-file", action="store_true", help="进度表逐文件显示")
+    parser.add_argument("--direct-interface", help="指定 macOS 有线网卡，默认 en0")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--per-file", action="store_true", default=True, help="逐文件显示进度（默认）")
+    mode.add_argument("--summary", dest="per_file", action="store_false", help="按文件夹汇总")
+    parser.add_argument("--block-mib", type=int, default=128, help="分块大小 MiB（默认 128）")
+    parser.add_argument("--connections", type=int, default=20, help="单文件并发上限（1 到 20）")
+    parser.add_argument("--files", type=int, default=20, help="文件并行上限（1 到 20）")
+    parser.add_argument("--retries", type=int, default=120, help="每块最多重试次数（0 到 120）")
+    parser.add_argument("--stall", type=int, default=90, help="单块无进展重连秒数")
+    parser.add_argument("--slow-window", type=int, default=180, help="整批低速观察秒数")
+    parser.add_argument("--slow-rate", type=int, default=1000000, help="低速阈值，字节/秒")
+    parser.add_argument("--offline", type=int, default=600, help="整批无数据暂停秒数")
     args = parser.parse_args()
-    main(args.url, args.directory, args.backend, args.task, args.direct_interface, args.per_file)
+    try:
+        settings = Settings(
+            args.block_mib * 1024**2,
+            args.connections,
+            args.files,
+            args.retries,
+            args.stall,
+            args.slow_window,
+            args.slow_rate,
+            args.offline,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    main(args.url, args.directory, args.backend, args.task, args.direct_interface, args.per_file, settings)
